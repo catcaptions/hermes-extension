@@ -18,10 +18,13 @@ Serves: http://127.0.0.1:8643/media?path=<absolute path>
                                      -> {ok, output}; read-only git ops in the
                                      repo containing the bridge's cwd, no shell)
 
-Only files under the allowed roots are served: %APPDATA%\\Hermes, the user
-home directory, and /tmp. Everything else gets a 403. /save writes to
-%TEMP%\\hm-media (inside the home root on Windows) and needs no extra access.
+All routes require HERMES_MEDIA_TOKEN. Default shared roots are
+~/.hermes/shared-media and the dedicated temporary hm-media directory. Add
+explicit folders using HERMES_MEDIA_ROOTS (separated by os.pathsep). Requests
+from web origins are rejected; only the configured extension origin gets CORS.
 """
+import base64
+import hashlib
 import http.client
 import http.server
 import json
@@ -41,6 +44,24 @@ import urllib.request
 sys.dont_write_bytecode = True
 
 HOST, PORT = '127.0.0.1', 8643
+MEDIA_TOKEN = os.environ.get('HERMES_MEDIA_TOKEN', '').strip()
+
+
+def extension_origin():
+    configured = os.environ.get('HERMES_EXTENSION_ORIGIN', '').strip()
+    if configured:
+        if not re.fullmatch(r'chrome-extension://[a-p]{32}', configured):
+            raise ValueError('HERMES_EXTENSION_ORIGIN must be an exact extension origin')
+        return configured
+    manifest_path = os.path.join(os.path.dirname(__file__), 'manifest.json')
+    with open(manifest_path, encoding='utf-8') as manifest_file:
+        key = json.load(manifest_file)['key']
+    digest = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
+    extension_id = ''.join(chr(ord('a') + int(char, 16)) for char in digest)
+    return 'chrome-extension://' + extension_id
+
+
+EXTENSION_ORIGIN = extension_origin()
 
 SAVE_DIR = os.path.join(tempfile.gettempdir(), 'hm-media')
 MAX_SAVE_BYTES = 5 * 1024 * 1024
@@ -59,13 +80,13 @@ SAVE_EXT = {
     'image/gif': 'gif',
 }
 
-ROOTS = []
-if os.environ.get('APPDATA'):
-    ROOTS.append(os.path.join(os.environ['APPDATA'], 'Hermes'))
-ROOTS.append(os.path.expanduser('~'))
-ROOTS.append('/tmp')
-ROOTS.append(r'C:\projects')  # TASK_BRIEF_12: folder-browsed files live here
-ROOTS = [os.path.normcase(os.path.realpath(r)) for r in ROOTS if os.path.isdir(r)]
+SHARED_DIR = os.path.expanduser('~/.hermes/shared-media')
+configured_roots = os.environ.get('HERMES_MEDIA_ROOTS', '').split(os.pathsep)
+ROOTS = [os.path.normcase(os.path.realpath(SHARED_DIR)),
+         os.path.normcase(os.path.realpath(SAVE_DIR))]
+for root in configured_roots:
+    if root.strip():
+        ROOTS.append(os.path.normcase(os.path.realpath(os.path.expanduser(root.strip()))))
 
 # TASK_BRIEF_12: /list sensitive-path blocklist (per official Hermes docs):
 # ~/.ssh, ~/.aws, ~/.config, AppData, any .env, OneDrive, and component names
@@ -260,6 +281,9 @@ def list_dir(path):
         full = os.path.join(rp, n)
         if _blocked_path(full):
             continue
+        resolved = os.path.normcase(os.path.realpath(full))
+        if not any(resolved == root or resolved.startswith(root + os.sep) for root in ROOTS):
+            continue
         try:
             is_dir = os.path.isdir(full)
             size = None if is_dir else os.path.getsize(full)
@@ -319,7 +343,56 @@ def run_git(op, n=None, ref=None):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    def _allowed_origin(self):
+        origin = self.headers.get('Origin')
+        return origin is None or origin == EXTENSION_ORIGIN
+
+    def _cors_headers(self):
+        if self.headers.get('Origin') == EXTENSION_ORIGIN:
+            self.send_header('Access-Control-Allow-Origin', EXTENSION_ORIGIN)
+            self.send_header('Vary', 'Origin')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+
+    def _authorize(self):
+        if not self._allowed_origin():
+            self._send(403, b'origin rejected')
+            return False
+        if not MEDIA_TOKEN:
+            self._send(503, b'media authentication is not configured')
+            return False
+        authorization = self.headers.get('Authorization', '')
+        incoming = authorization.removeprefix('Bearer ')
+        if not authorization.startswith('Bearer '):
+            parsed = urllib.parse.urlparse(self.path)
+            incoming = ''
+            if self.command == 'GET' and parsed.path == '/media':
+                incoming = urllib.parse.parse_qs(parsed.query).get('token', [''])[0]
+        if not secrets.compare_digest(incoming.encode('utf-8'), MEDIA_TOKEN.encode('utf-8')):
+            self._send(401, b'authentication required')
+            return False
+        return True
+
+    def do_OPTIONS(self):
+        if self.headers.get('Origin') != EXTENSION_ORIGIN:
+            return self._send(403, b'origin rejected')
+        if self.headers.get('Access-Control-Request-Method') not in ('GET', 'POST'):
+            return self._send(403, b'method rejected')
+        requested = self.headers.get('Access-Control-Request-Headers', '')
+        if any(header.strip().lower() not in ('authorization', 'content-type')
+               for header in requested.split(',') if header.strip()):
+            return self._send(403, b'headers rejected')
+        self.send_response(204)
+        self._cors_headers()
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST')
+        self.send_header('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def do_GET(self):
+        if not self._authorize():
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path != '/media':
             return self._send(404, b'not found')
@@ -340,7 +413,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get('If-None-Match') == etag:
             self.send_response(304)
             self.send_header('ETag', etag)
-            self.send_header('Access-Control-Allow-Origin', '*')
+            self._cors_headers()
             self.end_headers()
             return
         ext = os.path.splitext(path)[1].lstrip('.').lower()
@@ -348,8 +421,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type', MIME.get(ext, 'application/octet-stream'))
         self.send_header('Content-Length', str(st.st_size))
         self.send_header('ETag', etag)
-        self.send_header('Cache-Control', 'private, max-age=3600')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self._cors_headers()
         self.end_headers()
         try:
             # ponytail: 64 KB chunks, zero-copy via copyfileobj; avoids body=f.read()
@@ -360,6 +432,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass  # client closed — nothing to do
 
     def do_POST(self):
+        if not self._authorize():
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == '/save':
             return self._handle_save()
@@ -389,7 +463,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(resp)))
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self._cors_headers()
         self.end_headers()
         self.wfile.write(resp)
 
@@ -439,7 +513,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(resp)))
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self._cors_headers()
         self.end_headers()
         self.wfile.write(resp)
 
@@ -463,7 +537,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(resp)))
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self._cors_headers()
         self.end_headers()
         self.wfile.write(resp)
 
@@ -471,7 +545,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header('Content-Type', 'text/plain')
         self.send_header('Content-Length', str(len(msg)))
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self._cors_headers()
         self.end_headers()
         self.wfile.write(msg)
 
@@ -480,6 +554,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
+    if len(MEDIA_TOKEN) < 32:
+        sys.exit('Set HERMES_MEDIA_TOKEN to an independent random secret of at least 32 characters.')
     try:
         http.server.ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
     except KeyboardInterrupt:

@@ -8,6 +8,7 @@ const LEGACY_STORAGE_KEY = 'hermesMinimal';
 const DEFAULTS = {
   gatewayUrl: 'http://127.0.0.1:8642',
   apiKey: '',
+  mediaToken: '',
   sessionId: '',
   sessionTitle: 'New chat',
 };
@@ -54,6 +55,7 @@ const els = {
   settingsStatus: $('settings-status'),
   cfgUrl: $('cfg-url'),
   cfgKey: $('cfg-key'),
+  cfgMediaToken: $('cfg-media-token'),
   messages: $('messages'),
   emptyState: $('empty-state'),
   banner: $('banner'),
@@ -151,6 +153,7 @@ async function loadSettings() {
   activeSessionId = settings.sessionId || '';
   els.cfgUrl.value = settings.gatewayUrl || DEFAULTS.gatewayUrl;
   els.cfgKey.value = settings.apiKey || '';
+  els.cfgMediaToken.value = settings.mediaToken || '';
   els.sessionTitle.textContent = settings.sessionTitle || 'New chat';
 }
 
@@ -1013,7 +1016,7 @@ async function saveImageToBridge(dataUrl) {
   try {
     const res = await fetch(`${BRIDGE_BASE}/save`, {
       method: 'POST',
-      headers: { 'Content-Type': /^data:(.*?);/i.exec(dataUrl)?.[1] || 'image/png' },
+      headers: { 'Content-Type': /^data:(.*?);/i.exec(dataUrl)?.[1] || 'image/png', Authorization: `Bearer ${settings.mediaToken}` },
       body: dataUrlToBlob(dataUrl),
       signal: ac.signal,
     });
@@ -1099,7 +1102,7 @@ function mathHtml(item) {
 function bridgeUrl(raw) {
   const p = String(raw || '').trim();
   if (!/^[a-zA-Z]:[\\/]/.test(p) && !p.startsWith('/')) return null;
-  return `${BRIDGE_BASE}/media?path=${encodeURIComponent(p)}`;
+  return `${BRIDGE_BASE}/media?path=${encodeURIComponent(p)}&token=${encodeURIComponent(settings.mediaToken)}`;
 }
 
 // Boot-time bridge probe: any HTTP response (200/403/404) means UP; a
@@ -1109,8 +1112,8 @@ async function probeBridge() {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 1500);
   try {
-    await fetch(`${BRIDGE_BASE}/media?path=probe`, { signal: ac.signal });
-    bridgeUp = true;
+    const response = await fetch(`${BRIDGE_BASE}/media?path=probe`, { headers: { Authorization: `Bearer ${settings.mediaToken}` }, signal: ac.signal });
+    bridgeUp = response.status === 404 || response.status === 403;
   } catch {
     bridgeUp = false;
   } finally {
@@ -1504,6 +1507,7 @@ function openSettings(open) {
   if (open) {
     els.cfgUrl.value = settings.gatewayUrl || DEFAULTS.gatewayUrl;
     els.cfgKey.value = settings.apiKey || '';
+    els.cfgMediaToken.value = settings.mediaToken || '';
     els.settingsStatus.textContent = '';
     els.settingsStatus.className = 'status';
   }
@@ -2098,7 +2102,7 @@ async function bridgePost(path, body) {
   try {
     const res = await fetch(`${BRIDGE_BASE}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${settings.mediaToken}` },
       body: JSON.stringify(body),
       signal: ac.signal,
     });
@@ -2250,6 +2254,7 @@ async function attachFolderFile(meta) {
   let res;
   try {
     res = await fetch(`${BRIDGE_BASE}/media?path=${encodeURIComponent(path)}`, {
+      headers: { Authorization: `Bearer ${settings.mediaToken}` },
       signal: AbortSignal.timeout(60000),
     });
   } catch {
@@ -2959,8 +2964,7 @@ async function sendMessage(text) {
   const ctxBlocks = [];
   for (const item of attachedContext) {
     if (!full.includes(item.chip)) continue;
-    const block = { file: 'File', url: 'URL', git: 'Git', folder: 'Folder' }[item.kind] || item.kind;
-    ctxBlocks.push(`[${block}: ${item.label}]\n${item.content}`);
+    ctxBlocks.push(renderer.untrustedContext(item.kind, item.label, item.content));
   }
   if (ctxBlocks.length) full = `${full}${full ? '\n\n' : ''}--- Attached Context ---\n${ctxBlocks.join('\n\n')}`;
   if (mediaLines.length) full = `${full}${full ? '\n' : ''}${mediaLines.join('\n')}`;
@@ -3139,7 +3143,10 @@ document.addEventListener('click', (e) => {
 els.btnSave.addEventListener('click', async () => {
   const gatewayUrl = els.cfgUrl.value.trim() || DEFAULTS.gatewayUrl;
   const apiKey = els.cfgKey.value.trim();
-  await saveSettings({ gatewayUrl, apiKey });
+  const mediaToken = els.cfgMediaToken.value.trim();
+  await saveSettings({ gatewayUrl, apiKey, mediaToken });
+  renderCache.clear();
+  await probeBridge();
   els.settingsStatus.textContent = 'Saved.';
   els.settingsStatus.className = 'status ok';
   const ok = await refreshConnectionBadge();
@@ -3185,7 +3192,7 @@ function collectSteerTextAndClear() {
   for (const item of attachedContext) {
     // During a steer the prompt holds the chip text already — expand it here;
     // otherwise plain typed text stays as-is.
-    if (raw.includes(item.chip)) ctxBlocks.push(`[${{ file: 'File', url: 'URL', git: 'Git', folder: 'Folder' }[item.kind] || item.kind}: ${item.label}]\n${item.content}`);
+    if (raw.includes(item.chip)) ctxBlocks.push(renderer.untrustedContext(item.kind, item.label, item.content));
   }
   let text = raw;
   if (ctxBlocks.length) text = `${text}${text ? '\n\n' : ''}--- Attached Context ---\n${ctxBlocks.join('\n\n')}`;

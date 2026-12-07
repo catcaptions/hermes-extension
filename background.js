@@ -105,24 +105,25 @@ function connectWs() {
 async function onWsOpen() {
   wsRetry = 0;
   await chrome.alarms.clear(RECONNECT_ALARM).catch(() => {});
-  const { liveBrowserToken, rotatePairing } = await chrome.storage.local.get([
-    'liveBrowserToken', 'rotatePairing',
+  const { liveBrowserToken, rotatePairing, pendingBrowserToken } = await chrome.storage.local.get([
+    'liveBrowserToken', 'rotatePairing', 'pendingBrowserToken',
   ]);
-  const rotate = rotatePairing === true;
+  const rotate = rotatePairing === true && Boolean(liveBrowserToken);
   let token = liveBrowserToken;
-  if (!token || rotate) {
-    // Reset pairing: mint a fresh token; rotate:true re-pins it on the hub.
+  if (rotate) {
+    token = pendingBrowserToken || crypto.randomUUID();
+    await chrome.storage.local.set({ pendingBrowserToken: token });
+  } else if (!token) {
     token = crypto.randomUUID();
     await chrome.storage.local.set({ liveBrowserToken: token });
   }
-  if (rotate) await chrome.storage.local.remove('rotatePairing'); // one-shot
   wsSend({
     cmd: 'hello',
     token,
     extId: chrome.runtime.id,
     version: chrome.runtime.getManifest().version,
     browser: BROWSER_NAME,
-    ...(rotate ? { rotate: true } : {}),
+    ...(rotate ? { rotate: true, previousToken: liveBrowserToken || '' } : {}),
   });
   // Nothing counts until the hub answers. A missing/garbage ack means the
   // peer is NOT browser-mcp.py (gateway shadow, stale server) — close and
@@ -147,6 +148,11 @@ async function onWsMessage(e) {
   if (msg.cmd === 'hello-ack') {
     clearTimeout(ackTimer);
     if (msg.ok === true) {
+      const { pendingBrowserToken } = await chrome.storage.local.get('pendingBrowserToken');
+      if (pendingBrowserToken) {
+        await chrome.storage.local.set({ liveBrowserToken: pendingBrowserToken });
+        await chrome.storage.local.remove(['pendingBrowserToken', 'rotatePairing']);
+      }
       paired = true;
       broadcastBrowserState();
       // Demand-only debugger: NO attach here. Pairing is transport, not
@@ -576,13 +582,9 @@ async function disconnectAll() {
 }
 
 async function resetPairing() {
-  // Recovery from a 4401 lockout (e.g. wiped storage or a second profile):
-  // set the one-shot rotate flag and drop the stored token — the next
-  // hello sends a fresh token with rotate:true and the hub re-pins this
-  // browser's slot. Reconnect immediately.
+  // Rotate using the existing credential. Lost credentials require a local hub reset.
   wsEnabled = true;
   await chrome.storage.local.set({ rotatePairing: true });
-  await chrome.storage.local.remove('liveBrowserToken');
   clearTimeout(wsTimer);
   try { ws?.close(); } catch {}
   ws = null;
