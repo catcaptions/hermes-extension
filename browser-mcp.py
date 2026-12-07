@@ -580,7 +580,9 @@ def compact_ax_tree(nodes, max_items=80, ref_name=None):
         if n is None:
             return False
         r = role_of(n)
-        keep = r in INTERACTIVE_ROLES
+        keep = r in INTERACTIVE_ROLES or (
+            r in ('statictext', 'heading', 'alert', 'status')
+            and bool(_ax_field(n, 'name')))
         if not keep and r in STRUCTURAL_ROLES:
             keep = any(subtree_kept(c) for c in children.get(nid, ()))
         kept_cache[nid] = keep
@@ -605,6 +607,10 @@ def compact_ax_tree(nodes, max_items=80, ref_name=None):
         if n is None:
             return
         r = role_of(n)
+        parent = by_id.get(n.get('parentId'))
+        if r == 'statictext' and parent is not None:
+            if role_of(parent) in INTERACTIVE_ROLES and _ax_field(parent, 'name') == _ax_field(n, 'name'):
+                return
         if not subtree_kept(nid):
             for c in children.get(nid, ()):
                 emit(c, depth)

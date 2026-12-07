@@ -92,6 +92,15 @@ check('custom ref names', list(refs3.values()) == [101, 102, 103, 104])
 check('stable names reused', seen[101] == 'e1')
 
 
+# Static result messages must remain observable after a browser action.
+result_tree = [ax(1, 0, 'WebArea', 'Test'),
+               ax(2, 1, 'StaticText', 'Test réussi : HERMES-OK', bid=12),
+               ax(3, 1, 'heading', 'Read-only page', bid=13)]
+result_lines, result_refs, _ = bm.compact_ax_tree(result_tree)
+check('standalone result text retained', 'Test réussi : HERMES-OK' in '\n'.join(result_lines))
+check('standalone heading retained', 'Read-only page' in '\n'.join(result_lines))
+check('static text has no actionable refs', result_refs == {})
+
 # ── HubState ──────────────────────────────────────────────────────────────
 
 hs = bm.HubState()
