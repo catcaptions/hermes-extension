@@ -10,21 +10,21 @@ semantics on top — the envelope stays.
 - `ws://127.0.0.1:8645` — the hub **binds loopback only** and rejects
   non-loopback peers at connect time. No HTTP surface; the extension always
   connects **out** to the hub.
-- **Pairing token:** TOFU (trust-on-first-use), one slot **per browser** — the
-  `hello` carries `browser` (e.g. `Chrome`, `Edge`), and the **first** hello
-  from each browser pins that browser's token. Pins persist to
-  `.live-browser-token` next to the script: a JSON map `{"Chrome": tok, ...}`
-  when more than one browser is pinned, a single plain token when only the
-  legacy `*` slot exists (old single-token files are migrated to `*` on
-  load). Subsequent hellos must match their browser's pin — a mismatch
-  closes the socket with code `4401`. A browser's slot only re-pins when the
-  hello carries `rotate: true` (sidepanel "Reset pairing" — a one-shot flag
-  consumed on the next hello, which also mints a fresh token). A legacy `*`
-  pin migrates to a named slot **only** for a hello whose token equals the
-  `*` value, and is then pruned (no master key). Env `LIVE_BROWSER_TOKEN`
-  pins `*` for every browser and disables TOFU (no re-pin, no file write
-  while set). `browser-mcp.py --reset-pairing` clears the file. There is no
-  per-message token — the envelope has no field for it.
+- **Origin:** only `chrome-extension://efhcbfjhccbdcglgdhgbnikcnffcmhpb`
+  (the ID fixed by manifest.json's public key) is accepted. Missing origins,
+  web origins, and other extension IDs are rejected. This blocks web pages;
+  a local process can forge Origin and is still subject to token checks.
+- **Pairing token:** first-use TOFU pins a token only when no pins exist.
+  Browser names are restricted to Chrome, Edge, Brave, Chromium. Once a pin
+  exists, unknown browser slots cannot enroll through the network. A lost
+  credential or new browser requires a trusted local `--reset-pairing` and
+  restart; protect that enrollment window. Existing named pins still work.
+  A legacy `*` pin migrates only with its matching token; `*` is never an
+  accepted browser name. `LIVE_BROWSER_TOKEN` disables rotation and TOFU.
+  Rotation uses `{rotate: true, token: newToken, previousToken: oldToken}`
+  and requires the old token. The extension retains its old token and pending
+  new token until acknowledgement, so interrupted rotations can retry.
+  Keep `.live-browser-token` private to the user account.
 - **Hello-ack:** every `hello` gets exactly one `{"cmd":"hello-ack",
   "ok":true,"browser":...,"version":...}` (pair) or
   `{"cmd":"hello-ack","ok":false}` followed by close `4401` (reject). The
@@ -32,7 +32,7 @@ semantics on top — the envelope stays.
   this is how it distinguishes the hub from anything else shadowing the
   port (e.g. the gateway's wildcard listener while `browser-mcp.py` is
   down). Missing/garbage ack = failure → close + reconnect backoff.
-- **Takeover (last-writer-wins):** if a second connection pairs while one is
+- **Takeover (last-writer-wins):** only after a second connection authenticates while one is
   live, it supersedes the first: the old connection's tasks are cancelled
   and its shutdown does not clear the new pairing's state. (A `4403`
   already-paired reject was rejected instead — the extension would treat it
@@ -124,7 +124,7 @@ same alarm enforces the idle release (see above).
 
 | `cmd` | Direction | Purpose |
 |---|---|---|
-| `hello` | ext → hub | handshake `{token, extId, version, browser, rotate?}`; per-browser TOFU pin; wrong token → `hello-ack` `ok:false` + close `4401`; `rotate: true` re-pins the browser's slot |
+| `hello` | ext → hub | handshake `{token, extId, version, browser, rotate?, previousToken?}`; per-browser TOFU pin; wrong token → `hello-ack` `ok:false` + close `4401`; `rotate: true` requires `previousToken` before re-pinning |
 | `hello-ack` | hub → ext | handshake reply `{ok, browser, version}`; `ok:false` precedes the `4401` close; nothing else valid before a successful ack |
 | `cdp` | hub → ext | relay `method`/`params` to the attached tab; reply with CDP result/error |
 | `status` | hub → ext | reply `{attached, tab: {id,title,url,incognito}|null, debugger: "attached"|"none", browser}` |

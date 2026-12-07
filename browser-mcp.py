@@ -17,7 +17,7 @@ Pairing token: TOFU (trust-on-first-use), one slot PER BROWSER — the first
 hello from each browser (e.g. Chrome, Edge) pins that browser's token to
 `.live-browser-token` next to this script (JSON map; legacy single-token
 files are migrated to a '*' slot). A browser's slot only re-pins on a hello
-carrying `rotate: true` (sidepanel "Reset pairing"). A legacy '*' pin
+carrying `rotate: true` and a matching `previousToken`. A legacy '*' pin
 migrates to a named slot only for a token that matches it, and is pruned
 afterwards. Override/pin all browsers with env LIVE_BROWSER_TOKEN (no TOFU
 while set); `--reset-pairing` clears the file; `--print-token` prints the
@@ -308,8 +308,7 @@ class Connection:
     async def handle(self, msg):
         cmd = msg.get('cmd')
         if cmd == 'hello':
-            self._handle_hello(msg)
-            if bridge.paired:
+            if self._handle_hello(msg):
                 await self.send({'cmd': 'hello-ack', 'ok': True,
                                  'browser': bridge.browser,
                                  'version': bridge.ext_version})
@@ -317,6 +316,9 @@ class Connection:
             log('rejected hello: bad token (%s)' % str(msg.get('browser') or '?'))
             await self.send({'cmd': 'hello-ack', 'ok': False})
             await self.ws.close(code=4401, reason='bad token')
+            return
+        if bridge._conn is not self or not bridge.is_connected():
+            await self.ws.close(code=4401, reason='not paired')
             return
         if cmd is None:
             # No cmd field -> a response to one of our requests.
@@ -345,66 +347,48 @@ class Connection:
             await self.send({'id': msg.get('id'), 'ok': False, 'error': 'unknown cmd'})
 
     def _handle_hello(self, msg):
-        # Pairing/TOFU decisions only — no awaits inside (single lock hold).
         with bridge._lock:
-            browser_name = str(msg.get('browser') or '*')[:64]
+            browser_name = str(msg.get('browser') or '')[:64]
             incoming = str(msg.get('token') or '')
-            if not incoming:
-                # Soft unpaired: no token, nothing to pin, socket stays open
-                # (an empty token is not a bad-token reject).
-                bridge.paired = False
-                return
-            # Exact slot first; a legacy '*' pin is only a migration source,
-            # never a pair-by-value master credential.
+            previous = str(msg.get('previousToken') or '')
+            if not incoming or browser_name not in ('Chrome', 'Edge', 'Brave', 'Chromium'):
+                return False
             pin = bridge.pins.get(browser_name)
-            wildcard = bridge.pins.get('*') if pin is None else None
-            if pin is None and wildcard is not None and incoming == wildcard:
-                if bridge.env_pin:
-                    # Env token pins every browser: pair under '*' with no
-                    # slot bookkeeping (and no pin-file write).
-                    self._adopt(msg, browser_name, env=True)
-                else:
-                    # Legacy '*' pin: migrate to a named slot and prune the
-                    # master key so it can't mint other slots.
+            wildcard = bridge.pins.get('*')
+            if bridge.env_pin:
+                if not wildcard or not secrets.compare_digest(incoming, wildcard):
+                    return False
+            elif pin is not None:
+                if not secrets.compare_digest(incoming, pin):
+                    if not msg.get('rotate') or not secrets.compare_digest(previous, pin):
+                        return False
                     bridge.pins[browser_name] = incoming
-                    del bridge.pins['*']
                     _save_pins()
-                    self._adopt(msg, browser_name)
-                    log('TOFU paired (migrated from legacy pin) — token pinned to %s'
-                        % PAIRING_FILE.name)
-            elif pin is None and wildcard is not None:
-                # A legacy '*' pin exists but this token isn't it — a local
-                # process that only knows the port must not mint a slot.
-                bridge.paired = False
-            elif pin is None:
-                # TOFU: pin whatever token this browser's extension sends.
+            elif wildcard is not None:
+                if not secrets.compare_digest(incoming, wildcard):
+                    return False
                 bridge.pins[browser_name] = incoming
+                del bridge.pins['*']
                 _save_pins()
-                self._adopt(msg, browser_name)
-                log('TOFU paired with extension (%s) — token pinned to %s'
-                    % (browser_name, PAIRING_FILE.name))
-            elif incoming == pin:
-                self._adopt(msg, browser_name)
-            elif msg.get('rotate'):
-                # Explicit user-initiated token rotation (sidepanel
-                # "Reset pairing" -> one-shot rotate:true hello).
-                bridge.pins[browser_name] = incoming
-                _save_pins()
-                self._adopt(msg, browser_name)
-                log('rotate paired (%s) — token re-pinned to %s'
-                    % (browser_name, PAIRING_FILE.name))
+            elif bridge.pins:
+                # Adding a new browser requires a local reset, not a new untrusted slot.
+                return False
             else:
-                bridge.paired = False
-
-    @staticmethod
-    def _adopt(msg, browser_name, env=False):
-        bridge.paired = True
-        bridge.paired_browser = browser_name
-        bridge.browser = browser_name
-        bridge.ext_version = str(msg.get('version') or '')[:64]
-        log('paired with extension %s v%s (%s%s)'
-            % (str(msg.get('extId') or '?')[:64], bridge.ext_version,
-               browser_name, ' via env token' if env else ''))
+                bridge.pins[browser_name] = incoming
+                _save_pins()
+            old = bridge._conn
+            bridge._conn = self
+            bridge.paired = True
+            bridge.paired_browser = browser_name
+            bridge.browser = browser_name
+            bridge.ext_version = str(msg.get('version') or '')[:64]
+            if old is not None and old is not self:
+                old.active = False
+                old.pong_event.set()
+                for task in (old.reader_task, old.heartbeat_task):
+                    if task is not None:
+                        task.cancel()
+            return True
 
     def _handle_event(self, msg):
         """Forwarded chrome.debugger events for the attached tab. Consumed
@@ -481,28 +465,24 @@ async def ws_handler(ws):
         except Exception:
             pass
         return
+    request = getattr(ws, 'request', None)
+    headers = getattr(request, 'headers', None)
+    if headers is None:
+        headers = getattr(ws, 'request_headers', {})
+    if headers.get('Origin') != 'chrome-extension://efhcbfjhccbdcglgdhgbnikcnffcmhpb':
+        await ws.close(code=4400, reason='extension origin required')
+        return
     conn = Connection(ws)
-    old = None
-    with bridge._lock:
-        old = bridge._conn
-        if old is not None and old is not conn:
-            old.active = False
-            old.pong_event.set()
-        bridge._conn = conn
-    if old is not None and old is not conn:
-        # Takeover (last-writer-wins): the previous connection is superseded
-        # — cancel its tasks so its shutdown() cannot poison the new pairing.
-        # (A 4403 reject would make the extension back off forever while the
-        # other browser holds the slot.)
-        old.reader_task.cancel()
-        old.heartbeat_task.cancel()
     reader_task = asyncio.create_task(conn.reader())
     heartbeat_task = asyncio.create_task(conn.heartbeat())
     conn.reader_task = reader_task
     conn.heartbeat_task = heartbeat_task
-    await reader_task
-    heartbeat_task.cancel()
-    await conn.shutdown('connection closed')
+    try:
+        await reader_task
+    finally:
+        heartbeat_task.cancel()
+        await conn.shutdown('connection closed')
+        await ws.close()
 
 
 def _ws_thread():
@@ -600,7 +580,9 @@ def compact_ax_tree(nodes, max_items=80, ref_name=None):
         if n is None:
             return False
         r = role_of(n)
-        keep = r in INTERACTIVE_ROLES
+        keep = r in INTERACTIVE_ROLES or (
+            r in ('statictext', 'heading', 'alert', 'status')
+            and bool(_ax_field(n, 'name')))
         if not keep and r in STRUCTURAL_ROLES:
             keep = any(subtree_kept(c) for c in children.get(nid, ()))
         kept_cache[nid] = keep
@@ -625,6 +607,10 @@ def compact_ax_tree(nodes, max_items=80, ref_name=None):
         if n is None:
             return
         r = role_of(n)
+        parent = by_id.get(n.get('parentId'))
+        if r == 'statictext' and parent is not None:
+            if role_of(parent) in INTERACTIVE_ROLES and _ax_field(parent, 'name') == _ax_field(n, 'name'):
+                return
         if not subtree_kept(nid):
             for c in children.get(nid, ()):
                 emit(c, depth)
@@ -951,12 +937,11 @@ def _call_on_element(bid, function, args=None):
 
 
 def _is_password_field(bid):
-    """Structural guard: typing into input[type=password] needs explicit
-    user approval (DESIGN_BROWSER_USE.md §7.3)."""
+    """Identify password fields; inspection errors must not bypass the guard."""
     try:
         attrs = _cdp('DOM.getAttributes', {'nodeId': _node_id(bid)}).get('attributes') or []
-    except ToolError:
-        return False
+    except ToolError as err:
+        raise ToolError('SENSITIVE_ACTION: cannot inspect input type') from err
     for i, a in enumerate(attrs):
         if a == 'type' and i + 1 < len(attrs) and str(attrs[i + 1]).lower() == 'password':
             return True
@@ -964,11 +949,10 @@ def _is_password_field(bid):
 
 
 def _guard_typing(bid, confirm):
-    if _is_password_field(bid) and confirm != 'user_approved':
+    if _is_password_field(bid):
         raise ToolError("SENSITIVE_ACTION: this is a password field. The "
-                        "user must type credentials themselves — ask them, "
-                        "don't automate it (pass confirm='user_approved' "
-                        "only if the user explicitly typed approval).")
+                        "user must type credentials themselves. An agent "
+                        "argument cannot prove user approval.")
 
 
 def _page_url_title():
@@ -1255,8 +1239,7 @@ def browser_type(target: str, text: str, submit: bool = False,
     """%s
     Type text into an element (appends; use browser_fill to replace).
     submit=True presses Enter after typing. SECURITY: typing into a password
-    field requires confirm='user_approved' — otherwise ask the user to type
-    credentials themselves.""" % LIVE
+    field is blocked — ask the user to type credentials themselves.""" % LIVE
     bid, ref = _resolve_target(target)
     _guard_typing(bid, confirm)
     _describe(bid)
@@ -1271,7 +1254,7 @@ def browser_type(target: str, text: str, submit: bool = False,
 def browser_fill(target: str, text: str, confirm: str = '') -> str:
     """%s
     Replace an element's value (clear + type; React/Vue-safe native setter).
-    SECURITY: password fields require confirm='user_approved'.""" % LIVE
+    SECURITY: password fields must be filled manually by the user.""" % LIVE
     bid, ref = _resolve_target(target)
     _guard_typing(bid, confirm)
     _describe(bid)
@@ -1397,7 +1380,10 @@ def browser_evaluate(expression: str) -> object:
     """%s
     Evaluate JavaScript in the attached tab and return the JSON value. Use
     ONLY when snapshot/click/type can't do the job — this runs with the
-    user's real session; never touch credentials or payments.""" % LIVE
+    user's real session; never touch credentials or payments. Disabled unless
+    the operator sets LIVE_BROWSER_ALLOW_EVALUATE=1 before starting the hub.""" % LIVE
+    if os.environ.get('LIVE_BROWSER_ALLOW_EVALUATE') != '1':
+        raise ToolError('SENSITIVE_ACTION: arbitrary JavaScript is disabled')
     _ensure_domains()
     return _evaluate_js(expression)
 
@@ -1524,15 +1510,28 @@ def browser_upload_file(target: str, paths: list[str]) -> str:
     the page-JS FileList read-only restriction (browser_evaluate cannot assign
     input.files). If target is a wrapper (e.g. .dropify-wrapper) the tool
     auto-finds a descendant input[type=file]. Dispatches input/change so
-    JS/dropify listeners update. Handles single and multiple file inputs.""" % LIVE
+    JS/dropify listeners update. Disabled unless LIVE_BROWSER_UPLOAD_ROOTS
+    contains approved directories, separated by the OS path separator.""" % LIVE
     if not paths:
         raise ToolError('UPLOAD_EMPTY: pass at least one absolute file path')
+    configured_roots = os.environ.get('LIVE_BROWSER_UPLOAD_ROOTS', '')
+    roots = []
+    for root in configured_roots.split(os.pathsep):
+        if root.strip():
+            candidate = Path(root.strip()).expanduser()
+            if not candidate.is_absolute():
+                raise ToolError('SENSITIVE_ACTION: upload roots must be absolute')
+            roots.append(candidate.resolve())
+    if not roots:
+        raise ToolError('SENSITIVE_ACTION: file uploads disabled; configure LIVE_BROWSER_UPLOAD_ROOTS')
     abs_paths = []
     for p in paths:
-        path = Path(str(p)).expanduser()
+        path = Path(str(p)).expanduser().resolve()
+        if not any(path.is_relative_to(root) for root in roots):
+            raise ToolError('SENSITIVE_ACTION: file outside approved upload roots')
         if not path.is_file():
             raise ToolError('UPLOAD_MISSING: file not found: %s' % path)
-        abs_paths.append(str(path.resolve()))
+        abs_paths.append(str(path))
     _ensure_domains()
     bid, ref = _resolve_target(target)
     desc = _describe(bid)

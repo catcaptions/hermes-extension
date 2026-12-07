@@ -92,6 +92,15 @@ check('custom ref names', list(refs3.values()) == [101, 102, 103, 104])
 check('stable names reused', seen[101] == 'e1')
 
 
+# Static result messages must remain observable after a browser action.
+result_tree = [ax(1, 0, 'WebArea', 'Test'),
+               ax(2, 1, 'StaticText', 'Test réussi : HERMES-OK', bid=12),
+               ax(3, 1, 'heading', 'Read-only page', bid=13)]
+result_lines, result_refs, _ = bm.compact_ax_tree(result_tree)
+check('standalone result text retained', 'Test réussi : HERMES-OK' in '\n'.join(result_lines))
+check('standalone heading retained', 'Read-only page' in '\n'.join(result_lines))
+check('static text has no actionable refs', result_refs == {})
+
 # ── HubState ──────────────────────────────────────────────────────────────
 
 hs = bm.HubState()
@@ -166,9 +175,9 @@ except bm.ToolError as e:
     check('guard blocks', 'SENSITIVE_ACTION' in str(e))
 try:
     bm._guard_typing(7, 'user_approved')
-    check('guard allows approved', True)
+    check('guard rejects model approval', False)
 except bm.ToolError:
-    check('guard allows approved', False)
+    check('guard rejects model approval', True)
 try:
     bm._guard_typing(8, '')
     check('guard ignores non-password', True)
@@ -332,6 +341,86 @@ bm.browser_scroll()
 evals = [p for m, p in calls if m == 'Runtime.evaluate']
 check('page scroll default down', evals and 'window.scrollBy(0, 600)' in evals[0]['expression'])
 
+
+# Authentication must not mutate a healthy session on rejection.
+original_bridge = bm.bridge
+original_save = bm._save_pins
+bm._save_pins = lambda: None
+bm.bridge = bm.Bridge()
+class PairingSocket:
+    pass
+healthy = bm.Connection(PairingSocket())
+attacker = bm.Connection(PairingSocket())
+check('initial token enrolled', healthy._handle_hello({'browser': 'Chrome', 'token': 'old'}))
+check('unauthenticated rotation rejected', not attacker._handle_hello(
+    {'browser': 'Chrome', 'token': 'evil', 'rotate': True}))
+check('rejection preserves active connection', bm.bridge._conn is healthy and bm.bridge.paired)
+check('rejection preserves pin', bm.bridge.pins == {'Chrome': 'old'})
+check('wildcard browser rejected', not attacker._handle_hello(
+    {'browser': '*', 'token': 'evil', 'rotate': True}))
+check('unknown browser cannot mint another slot', not attacker._handle_hello(
+    {'browser': 'Edge', 'token': 'evil'}))
+check('authenticated rotation accepted', healthy._handle_hello(
+    {'browser': 'Chrome', 'token': 'new', 'rotate': True, 'previousToken': 'old'}))
+check('authenticated rotation updates pin', bm.bridge.pins['Chrome'] == 'new')
+bm.bridge = bm.Bridge()
+bm.bridge.env_pin = True
+bm.bridge.pins = {'*': 'fixed'}
+check('env token cannot be replaced via wildcard', not attacker._handle_hello(
+    {'browser': '*', 'token': 'evil', 'rotate': True, 'previousToken': 'fixed'}))
+check('env token cannot be rotated', not attacker._handle_hello(
+    {'browser': 'Chrome', 'token': 'evil', 'rotate': True, 'previousToken': 'fixed'}))
+check('env token still authenticates', healthy._handle_hello({'browser': 'Chrome', 'token': 'fixed'}))
+import asyncio
+import json
+from types import SimpleNamespace
+
+class FakePeer:
+    remote_address = ('127.0.0.1', 12345)
+
+    def __init__(self, origin, messages):
+        self.request = SimpleNamespace(headers={'Origin': origin})
+        self.messages = iter(messages)
+        self.closed = None
+        self.sent = []
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return json.dumps(next(self.messages))
+        except StopIteration:
+            raise StopAsyncIteration
+
+    async def close(self, **kwargs):
+        self.closed = kwargs.get('code')
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+
+async def test_peers():
+    bm.bridge = bm.Bridge()
+    bm.bridge.pins = {'Chrome': 'good'}
+    healthy = bm.Connection(PairingSocket())
+    bm.bridge._conn = healthy
+    bm.bridge.paired = True
+    web = FakePeer('https://attacker.example', [])
+    await bm.ws_handler(web)
+    check('web origin rejected', web.closed == 4400)
+    check('web rejection preserves session', bm.bridge._conn is healthy and bm.bridge.paired)
+    unpaired = FakePeer('chrome-extension://efhcbfjhccbdcglgdhgbnikcnffcmhpb', [
+        {'cmd': 'hello', 'browser': 'Chrome', 'token': 'bad', 'rotate': True},
+        {'cmd': 'attach', 'tabId': 99},
+    ])
+    await bm.ws_handler(unpaired)
+    check('bad hello rejected before takeover', bm.bridge._conn is healthy and bm.bridge.paired)
+    check('unpaired event rejected', bm.bridge.attached is None)
+    check('bad hello receives negative ack', unpaired.sent[0] == {'cmd': 'hello-ack', 'ok': False})
+
+asyncio.run(test_peers())
+bm.bridge = original_bridge
+bm._save_pins = original_save
 
 print()
 if FAILURES:
