@@ -304,3 +304,56 @@ curl -s -H "Authorization: Bearer KEY" http://127.0.0.1:8642/api/sessions?limit=
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+
+## Security hardening and migration
+
+The media bridge now requires a separate secret. Generate one with
+`python -c "import secrets; print(secrets.token_urlsafe(32))"`, set it as
+`HERMES_MEDIA_TOKEN` in the media bridge process environment, and paste the
+same value into **Settings → Media bridge token** in the extension.
+The server refuses startup if the secret is missing or shorter than 32 characters.
+Do not use the gateway API key for this secret.
+
+Only `~/.hermes/shared-media` and the bridge's temporary media directory are
+shared by default. Put files intended for the extension there. Additional
+explicit directories can be supplied in `HERMES_MEDIA_ROOTS`, separated by
+`os.pathsep` (`:` on Unix, `;` on Windows). Sharing the whole home directory
+reintroduces broad file exposure. API calls use a Bearer token; media elements
+use a token in the loopback URL. Avoid copying or sharing those URLs.
+`HERMES_EXTENSION_ORIGIN` can override the exact allowed extension origin if
+using a different unpacked extension ID. Foreign web origins are rejected.
+
+Password fields cannot be typed into through browser_type/browser_fill, even
+with a model-supplied approval string; enter credentials manually.
+`browser_evaluate` is disabled unless the hub process has
+`LIVE_BROWSER_ALLOW_EVALUATE=1`. This opt-in permits arbitrary page JavaScript
+with the real browser session. File uploads require explicit directories in
+`LIVE_BROWSER_UPLOAD_ROOTS` (same platform path separator); uploads outside
+those directories, including symlink escapes, are rejected.
+
+Attached web/file/Git content is serialized as quoted untrusted source data.
+This is a defense in depth measure, not a guarantee against prompt injection.
+Use the host agent's action approval controls for sensitive operations and keep
+JavaScript evaluation disabled unless needed. Browser pages and tool results
+must never authorize actions on the user's behalf.
+
+The browser hub only accepts the extension's fixed origin and authenticates a
+connection before replacing the current one. Rotation requires the previous
+secret. First enrollment still uses TOFU and must happen in a trusted local
+environment. If the previous key is lost, or another browser must be enrolled,
+stop the hub and run `python -B browser-mcp.py --reset-pairing` locally before
+restarting and pairing the intended extension. An environment-pinned
+`LIVE_BROWSER_TOKEN` cannot be rotated by the client.
+
+Security regression tests (no connected browser or account required):
+
+```sh
+node test_renderer.js
+python -B test_browser_mcp.py
+python -B tests/test_media_bridge.py
+python -B tests/test_sensitive_security.py
+```
+
+The HTTP tests use an ephemeral loopback port and temporary dummy files. Browser
+integration in a real profile is still required before release.
